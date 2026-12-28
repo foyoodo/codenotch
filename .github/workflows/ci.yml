@@ -24,8 +24,8 @@ jobs:
           xcodebuild -version
           xcrun --show-sdk-version
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Install toolchain via mise
+        uses: jdx/mise-action@v3
 
       - name: Check local signing detection
         run: bash Scripts/test-signing.sh

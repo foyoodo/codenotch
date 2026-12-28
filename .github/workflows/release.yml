@@ -25,8 +25,8 @@ jobs:
           xcodebuild -version
           xcrun --show-sdk-version
 
-      - name: Install dependencies
-        run: brew install xcodegen create-dmg
+      - name: Install toolchain via mise
+        uses: jdx/mise-action@v3
 
       - name: Run unit tests
         run: make test-ci

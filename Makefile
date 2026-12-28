@@ -362,25 +362,30 @@ build-ci: gen
 # executable bit on the way, which takes an .app bundle apart — the framework
 # inside it is symlinks. A dmg arrives as a single opaque file instead.
 dmg-ci: build-ci
-	@command -v create-dmg >/dev/null || (echo "brew install create-dmg" && exit 1)
 	rm -rf $(CI_DIR)/stage
 	mkdir -p $(CI_DIR)/stage
 	cp -R $(CI_APP) $(CI_DIR)/stage/
-	for i in 1 2 3; do \
+	@if command -v create-dmg >/dev/null 2>&1; then \
+		for i in 1 2 3; do \
+			rm -f $(CI_DMG); \
+			rm -f $(CI_DIR)/rw.*.dmg; \
+			hdiutil detach "/Volumes/$(APP_NAME)" -force 2>/dev/null || true; \
+			create-dmg \
+				--volname "$(APP_NAME)" \
+				--window-pos 400 300 \
+				--window-size 604 404 \
+				--icon-size 128 \
+				--icon "$(APP_NAME).app" 150 200 \
+				--app-drop-link 450 200 \
+				--hide-extension "$(APP_NAME).app" \
+				--background "docs/design/dmg-background.png" \
+				--skip-jenkins \
+				$(CI_DMG) $(CI_DIR)/stage && break || sleep 2; \
+		done; \
+	else \
+		ln -s /Applications $(CI_DIR)/stage/Applications; \
 		rm -f $(CI_DMG); \
-		rm -f $(CI_DIR)/rw.*.dmg; \
-		hdiutil detach "/Volumes/$(APP_NAME)" -force 2>/dev/null || true; \
-		create-dmg \
-			--volname "$(APP_NAME)" \
-			--window-pos 400 300 \
-			--window-size 604 404 \
-			--icon-size 128 \
-			--icon "$(APP_NAME).app" 150 200 \
-			--app-drop-link 450 200 \
-			--hide-extension "$(APP_NAME).app" \
-			--background "docs/design/dmg-background.png" \
-			--skip-jenkins \
-			$(CI_DMG) $(CI_DIR)/stage && break || sleep 2; \
-	done
+		hdiutil create -volname "$(APP_NAME)" -srcfolder $(CI_DIR)/stage -ov -format UDZO $(CI_DMG); \
+	fi
 	rm -rf $(CI_DIR)/stage
 	@echo "Unsigned disk image: $(CI_DMG)"
