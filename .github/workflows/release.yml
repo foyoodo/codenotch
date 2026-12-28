@@ -5,6 +5,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish GitHub Release for project.yml MARKETING_VERSION (creates tag if missing)"
+        type: boolean
+        default: false
 
 concurrency:
   group: release-${{ github.ref }}
@@ -137,9 +142,10 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || inputs.publish == true
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
           TAG: ${{ steps.meta.outputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
           ZIP_PATH: ${{ steps.assets.outputs.zip }}
@@ -172,6 +178,10 @@ jobs:
             gh release edit "${TAG}" "${FLAGS[@]}" >/dev/null
             gh release upload "${TAG}" "${ZIP_PATH}" "${SHA_PATH}" "${DMG_PATH}" --clobber
           else
-            gh release create "${TAG}" "${ZIP_PATH}" "${SHA_PATH}" "${DMG_PATH}" "${FLAGS[@]}"
+            CREATE_FLAGS=("${FLAGS[@]}")
+            if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+              CREATE_FLAGS+=(--target "${GITHUB_SHA}")
+            fi
+            gh release create "${TAG}" "${ZIP_PATH}" "${SHA_PATH}" "${DMG_PATH}" "${CREATE_FLAGS[@]}"
           fi
           rm -f notes.md
