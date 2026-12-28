@@ -215,7 +215,7 @@ SPARKLE_BIN = $(shell dirname $$(find $$HOME/Library/Developer/Xcode/DerivedData
 PAGES_DIR := site
 # Where the dmg actually sits. The enclosure URL the appcast advertises has to
 # match it exactly, or an update downloads and then fails to verify.
-DOWNLOAD_PREFIX := https://hivinz.com/
+DOWNLOAD_PREFIX := https://github.com/foyoodo/codenotch/releases/download/$(TAG)/
 
 appcast: $(DMG)
 	@test -n "$(SPARKLE_BIN)" || (echo "Sparkle tools not found — run make build first" && exit 1)

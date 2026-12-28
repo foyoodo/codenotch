@@ -1,0 +1,124 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'foyoodo/codenotch'
+    name: macOS Release (ad-hoc)
+    permissions:
+      contents: write
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --show-sdk-version
+
+      - name: Install dependencies
+        run: brew install xcodegen create-dmg
+
+      - name: Run unit tests
+        run: make test-ci
+
+      - name: Build disk image
+        run: make dmg-ci
+
+      - name: Verify app signature
+        run: codesign --verify --deep --strict build/ci/DerivedData/Build/Products/Release/Codenotch.app
+
+      - name: Package release assets
+        id: assets
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+          else
+            VERSION="$(awk -F'"' '/MARKETING_VERSION:/ {print $2}' project.yml)"
+            TAG="v${VERSION}"
+          fi
+
+          APP="build/ci/DerivedData/Build/Products/Release/Codenotch.app"
+          ZIP="build/ci/Codenotch-${VERSION}-darwin-arm64.zip"
+          SHA="${ZIP}.sha256"
+          DMG="build/ci/Codenotch-${VERSION}-unsigned.dmg"
+
+          BUILT_DMG="$(ls build/ci/*-unsigned.dmg | head -n 1)"
+          if [[ "${BUILT_DMG}" != "${DMG}" ]]; then
+            mv "${BUILT_DMG}" "${DMG}"
+          fi
+
+          ditto -c -k --sequesterRsrc --keepParent "${APP}" "${ZIP}"
+          (cd build/ci && shasum -a 256 "$(basename "${ZIP}")" > "$(basename "${SHA}")")
+
+          PRERELEASE=false
+          if [[ "${VERSION}" == *-* ]]; then
+            PRERELEASE=true
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "zip=${ZIP}" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "dmg=${DMG}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Codenotch-${{ steps.assets.outputs.version }}-${{ github.sha }}
+          path: |
+            ${{ steps.assets.outputs.zip }}
+            ${{ steps.assets.outputs.sha }}
+            ${{ steps.assets.outputs.dmg }}
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.assets.outputs.tag }}
+          VERSION: ${{ steps.assets.outputs.version }}
+          ZIP_PATH: ${{ steps.assets.outputs.zip }}
+          SHA_PATH: ${{ steps.assets.outputs.sha }}
+          DMG_PATH: ${{ steps.assets.outputs.dmg }}
+          PRERELEASE: ${{ steps.assets.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<EOF
+          Codenotch ${VERSION} (macOS ad-hoc signed build).
+
+          ### Install via Homebrew
+          \`\`\`sh
+          brew install --cask foyoodo/tap/codenotch
+          \`\`\`
+
+          ### Manual Install
+          Download \`$(basename "${DMG_PATH}")\`, drag \`Codenotch.app\` to \`/Applications\`, and clear quarantine once:
+          \`\`\`sh
+          xattr -dr com.apple.quarantine /Applications/Codenotch.app
+          \`\`\`
+          EOF
+
+          FLAGS=(--title "Codenotch ${VERSION}" --notes-file notes.md)
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            FLAGS+=(--prerelease)
+          fi
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" "${FLAGS[@]}" >/dev/null
+            gh release upload "${TAG}" "${ZIP_PATH}" "${SHA_PATH}" "${DMG_PATH}" --clobber
+          else
+            gh release create "${TAG}" "${ZIP_PATH}" "${SHA_PATH}" "${DMG_PATH}" "${FLAGS[@]}"
+          fi
+          rm -f notes.md

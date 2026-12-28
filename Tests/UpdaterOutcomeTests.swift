@@ -25,7 +25,7 @@ final class UpdaterOutcomeTests: XCTestCase {
         guard case .failed(let why) = Updater.outcome(afterTimeoutFrom: .checking) else {
             return XCTFail("a stalled check must not stay on Checking…")
         }
-        XCTAssertTrue(why.contains("hivinz.com"), why)
+        XCTAssertTrue(why.contains("github.com/foyoodo/codenotch/releases"), why)
         XCTAssertEqual(Updater.outcome(afterTimeoutFrom: .upToDate(Date(timeIntervalSince1970: 1))),
                        .upToDate(Date(timeIntervalSince1970: 1)))
     }
