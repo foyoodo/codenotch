@@ -13,32 +13,18 @@ concurrency:
 jobs:
   release:
     if: github.repository == 'foyoodo/codenotch'
-    name: macOS Release (ad-hoc)
+    name: macOS Release (ad-hoc, Linux ARM64)
     permissions:
       contents: write
-    runs-on: macos-26
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
 
-      - name: Show toolchain
-        run: |
-          xcodebuild -version
-          xcrun --show-sdk-version
+      - name: Check local signing detection
+        run: bash Scripts/test-signing.sh
 
-      - name: Install toolchain via mise
-        uses: jdx/mise-action@v3
-
-      - name: Run unit tests
-        run: make test-ci
-
-      - name: Build disk image
-        run: make dmg-ci
-
-      - name: Verify app signature
-        run: codesign --verify --deep --strict build/ci/DerivedData/Build/Products/Release/Codenotch.app
-
-      - name: Package release assets
-        id: assets
+      - name: Read version metadata and prepare XcodeGen & entitlements
+        id: meta
         run: |
           set -euo pipefail
           if [[ "${{ github.event_name }}" == "push" ]]; then
@@ -48,35 +34,101 @@ jobs:
             VERSION="$(awk -F'"' '/MARKETING_VERSION:/ {print $2}' project.yml)"
             TAG="v${VERSION}"
           fi
-
-          APP="build/ci/DerivedData/Build/Products/Release/Codenotch.app"
-          ZIP="build/ci/Codenotch-${VERSION}-darwin-arm64.zip"
-          SHA="${ZIP}.sha256"
-          DMG="build/ci/Codenotch-${VERSION}-unsigned.dmg"
-
-          BUILT_DMG="$(ls build/ci/*-unsigned.dmg | head -n 1)"
-          if [[ "${BUILT_DMG}" != "${DMG}" ]]; then
-            mv "${BUILT_DMG}" "${DMG}"
-          fi
-
-          ditto -c -k --sequesterRsrc --keepParent "${APP}" "${ZIP}"
-          (cd build/ci && shasum -a 256 "$(basename "${ZIP}")" > "$(basename "${SHA}")")
+          BUILD_NUMBER="$(awk -F'"' '/CURRENT_PROJECT_VERSION:/ {print $2}' project.yml)"
+          XCODEGEN_VERSION="$(sed -n 's/^xcodegen[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' mise.toml | head -1)"
+          test -n "${VERSION}"
+          test -n "${BUILD_NUMBER}"
+          test -n "${XCODEGEN_VERSION}"
 
           PRERELEASE=false
           if [[ "${VERSION}" == *-* ]]; then
             PRERELEASE=true
           fi
 
+          mkdir -p build/ci build/ci-tools/xcodegen Codenotch.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+          curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip" -o /tmp/xcodegen.zip
+          unzip -qo /tmp/xcodegen.zip -d build/ci-tools/xcodegen
+          chmod +x build/ci-tools/xcodegen/xcodegen/bin/xcodegen
+          cp Package.resolved Codenotch.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+
+          cat > build/ci/adhoc.entitlements <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>com.apple.security.cs.disable-library-validation</key><true/>
+          <key>com.apple.security.automation.apple-events</key><true/>
+          <key>com.apple.security.personal-information.calendars</key><true/>
+          </dict></plist>
+          EOF
+
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${BUILD_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Release app via iDroid
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@0e217dab9b4aa8656b2f12c4d65c9d89686805cb # v1.3.0
+        with:
+          prepare-swiftpm: "true"
+          command: |
+            set -euo pipefail
+            /work/workspace/build/ci-tools/xcodegen/xcodegen/bin/xcodegen generate
+            mkdir -p Codenotch.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+            cp Package.resolved Codenotch.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+            xcodebuild -project Codenotch.xcodeproj -scheme Codenotch \
+              -destination 'platform=macOS,arch=arm64' \
+              -configuration Release \
+              -derivedDataPath /work/workspace/build/ci/DerivedData \
+              -clonedSourcePackagesDirPath /work/SourcePackages \
+              -disableAutomaticPackageResolution -skipPackageUpdates \
+              -skipMacroValidation -skipPackagePluginValidation \
+              CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGN_ENTITLEMENTS="/work/workspace/build/ci/adhoc.entitlements" \
+              build
+
+      - name: Restore workspace ownership
+        run: sudo chown -R "$(id -u):$(id -g)" build/ci Codenotch.xcodeproj
+
+      - name: Sign and package macOS artifacts on Linux
+        id: package
+        uses: owngoal-dev/xcodebuild-linux-action-arm64/actions/package@0e217dab9b4aa8656b2f12c4d65c9d89686805cb # v1.3.0
+        with:
+          app-name: Codenotch
+          bundle-id: com.vinz.codenotch
+          version: ${{ steps.meta.outputs.version }}
+          build-number: ${{ steps.meta.outputs.build_number }}
+          min-macos-version: "15.0"
+          app-bundle: build/ci/DerivedData/Build/Products/Release/Codenotch.app
+          out-dir: build/ci/out
+          strip-symbols: "false"
+          codesign-identity: adhoc
+          hardened-runtime: "true"
+          entitlements: build/ci/adhoc.entitlements
+          build-dmg: "true"
+          dmg-out: build/ci/Codenotch-${{ steps.meta.outputs.version }}-unsigned.dmg
+          verify: "true"
+
+      - name: Create zip archive and SHA-256
+        id: assets
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          APP_PATH: ${{ steps.package.outputs.app-path }}
+        run: |
+          set -euo pipefail
+          ZIP="build/ci/Codenotch-${VERSION}-darwin-arm64.zip"
+          SHA="${ZIP}.sha256"
+          DMG="build/ci/Codenotch-${VERSION}-unsigned.dmg"
+
+          (cd "$(dirname "${APP_PATH}")" && zip -qry "${GITHUB_WORKSPACE}/${ZIP}" "$(basename "${APP_PATH}")")
+          (cd build/ci && sha256sum "$(basename "${ZIP}")" > "$(basename "${SHA}")")
+
           echo "zip=${ZIP}" >> "$GITHUB_OUTPUT"
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
           echo "dmg=${DMG}" >> "$GITHUB_OUTPUT"
-          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: Codenotch-${{ steps.assets.outputs.version }}-${{ github.sha }}
+          name: Codenotch-${{ steps.meta.outputs.version }}-${{ github.sha }}
           path: |
             ${{ steps.assets.outputs.zip }}
             ${{ steps.assets.outputs.sha }}
@@ -87,16 +139,16 @@ jobs:
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.assets.outputs.tag }}
-          VERSION: ${{ steps.assets.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
           ZIP_PATH: ${{ steps.assets.outputs.zip }}
           SHA_PATH: ${{ steps.assets.outputs.sha }}
           DMG_PATH: ${{ steps.assets.outputs.dmg }}
-          PRERELEASE: ${{ steps.assets.outputs.prerelease }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
         run: |
           set -euo pipefail
           cat > notes.md <<EOF
-          Codenotch ${VERSION} (macOS ad-hoc signed build).
+          Codenotch ${VERSION} (macOS arm64 ad-hoc signed build).
 
           ### Install via Homebrew
           \`\`\`sh

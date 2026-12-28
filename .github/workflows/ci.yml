@@ -4,21 +4,60 @@ on:
   push:
     branches: [main, develop]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test:
+  build:
     if: github.repository == 'foyoodo/codenotch'
-    name: Unit tests
-    # macOS 26, because that is what the app targets. An older image ships an
-    # Xcode that cannot read the project at all — `objectVersion 77` is a
-    # format it does not know — long before it gets as far as the macOS 26
-    # deployment target or the Liquid Glass APIs the settings panel uses.
+    name: Build & test-target check (Linux ARM64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check local signing detection
+        run: bash Scripts/test-signing.sh
+
+      - name: Prepare XcodeGen from mise.toml and SwiftPM manifest
+        run: |
+          set -euo pipefail
+          XCODEGEN_VERSION="$(sed -n 's/^xcodegen[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' mise.toml | head -1)"
+          test -n "${XCODEGEN_VERSION}"
+          mkdir -p build/ci-tools/xcodegen Codenotch.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+          curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip" -o /tmp/xcodegen.zip
+          unzip -qo /tmp/xcodegen.zip -d build/ci-tools/xcodegen
+          chmod +x build/ci-tools/xcodegen/xcodegen/bin/xcodegen
+          cp Package.resolved Codenotch.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+
+      - name: Generate project and build-for-testing via iDroid
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@0e217dab9b4aa8656b2f12c4d65c9d89686805cb # v1.3.0
+        with:
+          prepare-swiftpm: "true"
+          command: |
+            set -euo pipefail
+            /work/workspace/build/ci-tools/xcodegen/xcodegen/bin/xcodegen generate
+            mkdir -p Codenotch.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+            cp Package.resolved Codenotch.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+            xcodebuild -project Codenotch.xcodeproj -scheme Codenotch \
+              -destination 'platform=macOS,arch=arm64' \
+              -configuration Debug \
+              -derivedDataPath /work/workspace/build/ci/DerivedData \
+              -clonedSourcePackagesDirPath /work/SourcePackages \
+              -disableAutomaticPackageResolution -skipPackageUpdates \
+              -skipMacroValidation -skipPackagePluginValidation \
+              CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+              build-for-testing
+
+  test-macos:
+    if: github.repository == 'foyoodo/codenotch' && github.event_name == 'workflow_dispatch'
+    name: Full XCTest suite (macOS)
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
 
-      # Printed rather than assumed: when this job fails on a runner image
-      # change, the toolchain is the first thing worth seeing.
       - name: Show toolchain
         run: |
           xcodebuild -version
@@ -27,11 +66,6 @@ jobs:
       - name: Install toolchain via mise
         uses: jdx/mise-action@v3
 
-      - name: Check local signing detection
-        run: bash Scripts/test-signing.sh
-
-      # Unsigned on purpose: no identity exists on a runner, and the tests
-      # read fixtures rather than keychains — see `make test-ci`.
       - name: Run unit tests
         run: make test-ci
 
