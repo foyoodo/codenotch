@@ -50,12 +50,14 @@ struct AntigravityUsageCLI: Sendable {
         return directory
     }
 
-    /// Locates the installed `agy` binary without relying on Finder's minimal `PATH`.
+    /// Locates the installed `agy` binary without relying on Finder's minimal `PATH`,
+    /// falling back to the user's login shell for tools managed by version managers.
     static func locate(
         home: URL = AntigravityProfile.homeDirectory,
         root: URL = URL(fileURLWithPath: "/"),
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        loginShellLookup: ((String) -> String?)? = nil
     ) -> AntigravityUsageCLI? {
         var candidates: [URL] = userSearchPaths.map { home.appendingPathComponent($0) }
             + systemSearchPaths.map { root.appendingPathComponent($0) }
@@ -70,15 +72,36 @@ struct AntigravityUsageCLI: Sendable {
             }
         }
 
-        guard let found = candidates.first(where: {
+        if let found = candidates.first(where: {
             fileManager.isExecutableFile(atPath: $0.path)
-        }) else {
-            return nil
+        }) {
+            return AntigravityUsageCLI(binary: found) {
+                try run(binary: found)
+            }
         }
 
-        return AntigravityUsageCLI(binary: found) {
-            try run(binary: found)
+        let resolver: ((String) -> String?)?
+        if let loginShellLookup {
+            resolver = loginShellLookup
+        } else if root.path == "/", !Runtime.isUnderTest {
+            resolver = { TerminalCommand.resolveInLoginShell($0, fileManager: fileManager) }
+        } else {
+            resolver = nil
         }
+
+        if let resolver {
+            for name in ["agy", "antigravity"] {
+                if let path = resolver(name),
+                   fileManager.isExecutableFile(atPath: path) {
+                    let found = URL(fileURLWithPath: path)
+                    return AntigravityUsageCLI(binary: found) {
+                        try run(binary: found)
+                    }
+                }
+            }
+        }
+
+        return nil
     }
 
     /// Executes `agy -p /usage --output-format json` off the cooperative pool and
@@ -98,6 +121,11 @@ struct AntigravityUsageCLI: Sendable {
         var environment = ProcessInfo.processInfo.environment
         environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
         environment["PWD"] = scratch.path
+        let binDir = binary.deletingLastPathComponent().path
+        let existingPath = environment["PATH"] ?? ""
+        if !existingPath.split(separator: ":").map(String.init).contains(binDir) {
+            environment["PATH"] = existingPath.isEmpty ? binDir : "\(binDir):\(existingPath)"
+        }
 
         let process = Process()
         process.executableURL = binary

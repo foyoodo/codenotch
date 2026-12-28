@@ -3143,6 +3143,46 @@ final class AntigravityUsageCLITests: XCTestCase {
         XCTAssertEqual(located?.binary.path, binary.path)
     }
 
+    func testOfficialCLILocateFallsBackToLoginShellLookup() throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("agy-shell-locate-\(UUID().uuidString)")
+        let home = root.appendingPathComponent("home")
+        let customDir = root.appendingPathComponent("custom-tool-dir")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: customDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let binary = customDir.appendingPathComponent("agy")
+        try "#!/bin/sh\n".write(to: binary, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
+
+        let located = AntigravityUsageCLI.locate(
+            home: home,
+            root: root,
+            environment: [:],
+            loginShellLookup: { name in name == "agy" ? binary.path : nil }
+        )
+        XCTAssertEqual(located?.binary.path, binary.path)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: binary.path)
+        XCTAssertNil(
+            AntigravityUsageCLI.locate(
+                home: home,
+                root: root,
+                environment: [:],
+                loginShellLookup: { name in name == "agy" ? binary.path : nil }
+            )
+        )
+        XCTAssertNil(
+            AntigravityUsageCLI.locate(
+                home: home,
+                root: root,
+                environment: [:],
+                loginShellLookup: { _ in nil }
+            )
+        )
+    }
+
     func testProviderPrefersOfficialCLIWithCachingWithoutCallingGoogle() async throws {
         final class State: @unchecked Sendable {
             private let lock = NSLock()

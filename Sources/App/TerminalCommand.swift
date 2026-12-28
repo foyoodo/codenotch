@@ -106,27 +106,124 @@ enum TerminalCommand {
             ? path : "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    /// The login shell's own answer, by path.
-    private static func loginShellFinds(_ binary: String) -> String? {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        p.arguments = ["-lc", "command -v \(binary)"]
-        let out = Pipe()
-        p.standardOutput = out; p.standardError = FileHandle.nullDevice
-        let done = DispatchSemaphore(value: 0)
-        p.terminationHandler = { _ in done.signal() }
-        guard (try? p.run()) != nil else { return nil }
-        // A shell stuck on its own startup is not a reason to stop the app.
-        guard done.wait(timeout: .now() + 3) == .success else {
-            p.terminate()
-            return nil
+    /// The user's configured login shell (`$SHELL`, then `passwd`, finally `/bin/zsh`).
+    static func userLoginShell(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default
+    ) -> String {
+        if let envShell = environment["SHELL"], !envShell.isEmpty,
+           fileManager.isExecutableFile(atPath: envShell) {
+            return envShell
         }
-        guard p.terminationStatus == 0 else { return nil }
-        let found = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        // An alias or function prints its definition, not a path; the bare
-        // name is what the shell runs then.
-        return found.hasPrefix("/") ? found : binary
+        if let pwShellPtr = getpwuid(getuid())?.pointee.pw_shell {
+            let pwShell = String(cString: pwShellPtr)
+            if !pwShell.isEmpty, fileManager.isExecutableFile(atPath: pwShell) {
+                return pwShell
+            }
+        }
+        return "/bin/zsh"
+    }
+
+    /// Runs `command -v <binary>` in `shell`, trying `-lc` first and `-ilc`
+    /// as a fallback, draining stdout incrementally so shell hooks cannot fill
+    /// the pipe buffer or hang past the timeout via inherited file descriptors.
+    private static func commandVOutput(for binary: String, shell: String) -> String? {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+        guard !binary.isEmpty,
+              binary.unicodeScalars.allSatisfy({ allowed.contains($0) })
+        else { return nil }
+
+        final class Collected: @unchecked Sendable {
+            private let lock = NSLock()
+            private var data = Data()
+            private var timedOut = false
+            private let maxBytes = 64 * 1024
+            let ended = DispatchSemaphore(value: 0)
+            func append(_ chunk: Data) {
+                lock.lock()
+                if data.count < maxBytes {
+                    data.append(chunk.prefix(maxBytes - data.count))
+                }
+                lock.unlock()
+            }
+            var value: Data { lock.lock(); defer { lock.unlock() }; return data }
+            func markTimedOut() { lock.lock(); timedOut = true; lock.unlock() }
+            var didTimeout: Bool { lock.lock(); defer { lock.unlock() }; return timedOut }
+        }
+
+        func runShell(args: [String]) -> String? {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: shell)
+            p.arguments = args
+            let out = Pipe()
+            p.standardInput = FileHandle.nullDevice
+            p.standardOutput = out
+            p.standardError = FileHandle.nullDevice
+
+            let collected = Collected()
+            let reader = out.fileHandleForReading
+            reader.readabilityHandler = { handle in
+                let chunk = handle.availableData
+                if chunk.isEmpty {
+                    handle.readabilityHandler = nil
+                    collected.ended.signal()
+                } else {
+                    collected.append(chunk)
+                }
+            }
+
+            let done = DispatchSemaphore(value: 0)
+            p.terminationHandler = { _ in done.signal() }
+            guard (try? p.run()) != nil else {
+                reader.readabilityHandler = nil
+                return nil
+            }
+            // A shell stuck on its own startup is not a reason to stop the app.
+            if done.wait(timeout: .now() + 3) == .timedOut {
+                collected.markTimedOut()
+                p.terminate()
+                if done.wait(timeout: .now() + 0.5) == .timedOut {
+                    kill(p.processIdentifier, SIGKILL)
+                    _ = done.wait(timeout: .now() + 0.5)
+                }
+            }
+            _ = collected.ended.wait(timeout: .now() + 0.2)
+            reader.readabilityHandler = nil
+
+            guard !collected.didTimeout, p.terminationStatus == 0 else { return nil }
+            let text = String(decoding: collected.value, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? nil : text
+        }
+
+        return runShell(args: ["-lc", "command -v \(binary)"])
+            ?? runShell(args: ["-ilc", "command -v \(binary)"])
+    }
+
+    /// Resolves `binary` to an executable path using the user's login shell,
+    /// trying `-lc` first and `-ilc` as a fallback for shells whose version
+    /// managers are activated only in interactive rc files.
+    static func resolveInLoginShell(
+        _ binary: String,
+        shell: String? = nil,
+        fileManager: FileManager = .default
+    ) -> String? {
+        let shellPath = shell ?? userLoginShell(fileManager: fileManager)
+        guard let output = commandVOutput(for: binary, shell: shellPath) else { return nil }
+        return output
+            .split(whereSeparator: \.isNewline)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .last { $0.hasPrefix("/") && fileManager.isExecutableFile(atPath: $0) }
+    }
+
+    /// The login shell's own answer, by path (or bare name for aliases/functions).
+    private static func loginShellFinds(_ binary: String) -> String? {
+        guard let output = commandVOutput(for: binary, shell: userLoginShell()) else { return nil }
+        let executablePath = output
+            .split(whereSeparator: \.isNewline)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .last { $0.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: $0) }
+        return executablePath ?? binary
     }
 
     /// Run a command in a new window of the first installed terminal.
