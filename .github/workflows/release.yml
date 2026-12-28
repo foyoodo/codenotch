@@ -72,6 +72,7 @@ jobs:
           prepare-swiftpm: "true"
           command: |
             set -euo pipefail
+            export USER=root
             /work/workspace/build/ci-tools/xcodegen/xcodegen/bin/xcodegen generate
             mkdir -p Codenotch.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
             cp Package.resolved Codenotch.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
