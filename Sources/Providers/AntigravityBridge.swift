@@ -16,6 +16,11 @@ import os
 /// itself uses. It works only while Antigravity is running, which is honest:
 /// the figure comes from Antigravity, so Antigravity has to be there.
 enum AntigravityBridge {
+    enum Scheme: String, Equatable {
+        case https
+        case http
+    }
+
     /// Where the language server is listening, and the token it demands.
     struct Endpoint: Equatable {
         /// Every port the server listens on. It opens two and only one serves
@@ -26,6 +31,13 @@ enum AntigravityBridge {
         /// The IDE's language server and `agy --hub` refuse without the one they
         /// were started with, so it is sent wherever there is one to send.
         let csrfToken: String?
+        let scheme: Scheme
+
+        init(ports: [Int], csrfToken: String?, scheme: Scheme = .https) {
+            self.ports = ports
+            self.csrfToken = csrfToken
+            self.scheme = scheme
+        }
     }
 
     /// Antigravity is built on Codeium's stack, and the header still says so.
@@ -39,12 +51,108 @@ enum AntigravityBridge {
 
     // MARK: - Finding it
 
-    /// The token is passed to the language server on its command line, so the
-    /// process table is the source of truth. There is no file to read: the
-    /// server is started with `--https_server_port 0`, meaning the port is
-    /// chosen at runtime and never written down.
-    static func discover(processTable: String? = nil, listeningPorts: ((Int) -> [Int])? = nil)
-        -> Endpoint? {
+    /// Every `~/.gemini/antigravity*` install directory, sorted deterministically.
+    static func stateRoots(
+        home: URL = URL(fileURLWithPath: NSHomeDirectory()),
+        fileManager: FileManager = .default
+    ) -> [URL] {
+        let gemini = home.appendingPathComponent(".gemini")
+        let names = (try? fileManager.contentsOfDirectory(atPath: gemini.path)) ?? []
+        return names
+            .filter { $0.hasPrefix("antigravity") }
+            .sorted()
+            .map { gemini.appendingPathComponent($0) }
+            .filter { url in
+                var isDir: ObjCBool = false
+                return fileManager.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+            }
+    }
+
+    private struct HubMetadata: Decodable {
+        let pid: Int?
+        let httpsPort: Int?
+        let httpPort: Int?
+        let csrfToken: String?
+    }
+
+    /// Reads `~/.gemini/antigravity*/daemon/hub_*.json`, newest first, and returns
+    /// the first entry with a non-empty `csrfToken` whose `httpsPort` (or
+    /// `httpPort` when HTTPS is disabled, as in `language_server` 2.43.1) is
+    /// actively listening.
+    static func hubEndpoint(
+        in roots: [URL],
+        listeningPorts: () -> Set<Int> = { allListeningLoopbackPorts() },
+        fileManager: FileManager = .default
+    ) -> Endpoint? {
+        var candidates: [(modifiedAt: Date, path: String, url: URL)] = []
+        for root in roots {
+            let daemon = root.appendingPathComponent("daemon", isDirectory: true)
+            guard let files = try? fileManager.contentsOfDirectory(
+                at: daemon,
+                includingPropertiesForKeys: [.contentModificationDateKey]
+            ) else { continue }
+            for url in files {
+                let name = url.lastPathComponent
+                guard name.hasPrefix("hub_") && name.hasSuffix(".json") else { continue }
+                let modifiedAt = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+                    ?? .distantPast
+                candidates.append((modifiedAt: modifiedAt, path: url.path, url: url))
+            }
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        candidates.sort { lhs, rhs in
+            if lhs.modifiedAt != rhs.modifiedAt {
+                return lhs.modifiedAt > rhs.modifiedAt
+            }
+            return lhs.path > rhs.path
+        }
+
+        var activePorts: Set<Int>?
+        for candidate in candidates {
+            guard let data = try? Data(contentsOf: candidate.url),
+                  let hub = try? JSONDecoder().decode(HubMetadata.self, from: data),
+                  let token = hub.csrfToken, !token.isEmpty
+            else { continue }
+
+            let httpsPort = (hub.httpsPort ?? 0) > 0 ? hub.httpsPort : nil
+            let httpPort = (hub.httpPort ?? 0) > 0 ? hub.httpPort : nil
+            guard httpsPort != nil || httpPort != nil else { continue }
+
+            let listening = activePorts ?? {
+                let ports = listeningPorts()
+                activePorts = ports
+                return ports
+            }()
+            if let httpsPort, listening.contains(httpsPort) {
+                return Endpoint(ports: [httpsPort], csrfToken: token, scheme: .https)
+            }
+            if let httpPort, listening.contains(httpPort) {
+                return Endpoint(ports: [httpPort], csrfToken: token, scheme: .http)
+            }
+        }
+        return nil
+    }
+
+    /// `language_server` 2.34+/2.36+ stops putting `--csrf_token` on the command
+    /// line and writes it with the port to `~/.gemini/antigravity*/daemon/hub_<port>.json`.
+    /// Read those files first, then fall back to scanning the process table for
+    /// older IDE builds, standalone `agy`, `agy --hub`, and ACP servers.
+    static func discover(
+        processTable: String? = nil,
+        listeningPorts: ((Int) -> [Int])? = nil,
+        hubRoots: [URL]? = nil,
+        allListeningPorts: (() -> Set<Int>)? = nil
+    ) -> Endpoint? {
+        let resolvedHubRoots = hubRoots ?? (Runtime.isUnderTest ? [] : stateRoots())
+        if !resolvedHubRoots.isEmpty,
+           let endpoint = hubEndpoint(
+               in: resolvedHubRoots,
+               listeningPorts: allListeningPorts ?? { allListeningLoopbackPorts() }
+           ) {
+            return endpoint
+        }
+
         let table = processTable ?? run("/bin/ps", ["-Ao", "pid,command"])
         let lines = table.split(separator: "\n")
 
@@ -148,12 +256,14 @@ enum AntigravityBridge {
         return table.split(separator: "\n").contains(where: isACP)
     }
 
-    /// IDE runs as language_server with --csrf_token or Antigravity.app.
+    /// IDE runs as language_server with --csrf_token or
+    /// --read_host_bridge_token_from_stdin, or as Antigravity.app / Antigravity IDE.app.
     /// `agy --hub` has a token too, and its line can name either, but it is
     /// the CLI, not the IDE.
     static func isIDE(_ line: Substring) -> Bool {
         !isCLI(line) && !isWindsurf(line) && (
-            (line.contains("language_server") && line.contains("--csrf_token")) ||
+            (line.contains("language_server") &&
+                (line.contains("--csrf_token") || line.contains("--read_host_bridge_token_from_stdin"))) ||
             line.contains("Antigravity.app") || line.contains("Antigravity IDE.app")
         )
     }
@@ -236,17 +346,42 @@ enum AntigravityBridge {
         }
     }
 
+    /// Every TCP port actively listening on loopback (`127.0.0.1`, `[::1]`, or `*`),
+    /// read in one `lsof` call so verifying `daemon/hub_*.json` does not spawn a
+    /// subprocess per stale hub file.
+    static func allListeningLoopbackPorts() -> Set<Int> {
+        let output = run("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN"])
+        return parseLoopbackPorts(fromLSOF: output)
+    }
+
+    static func parseLoopbackPorts(fromLSOF output: String) -> Set<Int> {
+        var ports: Set<Int> = []
+        for line in output.split(separator: "\n") {
+            guard let address = line.split(separator: " ").last(where: { $0.contains(":") }),
+                  address.hasPrefix("127.0.0.1:") || address.hasPrefix("[::1]:") || address.hasPrefix("*:"),
+                  let colon = address.lastIndex(of: ":"),
+                  let port = Int(address[address.index(after: colon)...]),
+                  port > 0
+            else { continue }
+            ports.insert(port)
+        }
+        return ports
+    }
+
     // MARK: - Asking it
 
     static func quota(from endpoint: Endpoint, session: URLSession) async throws -> [LimitWindow] {
         var lastError: Error?
+        let schemes: [Scheme] = endpoint.scheme == .http ? [.http] : [.https, .http]
         for port in endpoint.ports {
-            do {
-                let windows = try await quota(port: port, token: endpoint.csrfToken,
-                                              session: session)
-                if !windows.isEmpty { return windows }
-            } catch {
-                lastError = error
+            for scheme in schemes {
+                do {
+                    let windows = try await quota(port: port, token: endpoint.csrfToken,
+                                                  scheme: scheme, session: session)
+                    if !windows.isEmpty { return windows }
+                } catch {
+                    lastError = error
+                }
             }
         }
         if let lastError { throw lastError }
@@ -254,9 +389,10 @@ enum AntigravityBridge {
     }
 
     private static func quota(port: Int, token: String?,
+                              scheme: Scheme = .https,
                               session: URLSession) async throws -> [LimitWindow] {
         var request = URLRequest(
-            url: URL(string: "https://127.0.0.1:\(port)\(service)")!
+            url: URL(string: "\(scheme.rawValue)://127.0.0.1:\(port)\(service)")!
         )
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -461,7 +597,8 @@ enum AntigravityBridge {
                 at: applications, includingPropertiesForKeys: nil)
             else { continue }
             for app in entries where app.pathExtension == "app" {
-                if app.deletingPathExtension().lastPathComponent.lowercased() == "antigravity" {
+                let bundleName = app.deletingPathExtension().lastPathComponent.lowercased()
+                if bundleName == "antigravity" || bundleName == "antigravity ide" {
                     let binary = app
                         .appendingPathComponent("Contents/Resources/bin/language_server")
                     if fileManager.isExecutableFile(atPath: binary.path) { return binary }

@@ -1116,6 +1116,232 @@ final class AntigravityBridgeTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: fake.path)
         XCTAssertNil(AntigravityBridge.serverBinaryURL(applications: [root]))
     }
+
+    func testFindsTheBinaryInsideAntigravityIDEApp() throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("apps-ide-\(UUID().uuidString)")
+        let bin = root.appendingPathComponent("Antigravity IDE.app/Contents/Resources/bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fake = bin.appendingPathComponent("language_server")
+        try Data("#!/bin/sh\n".utf8).write(to: fake)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        XCTAssertEqual(AntigravityBridge.serverBinaryURL(applications: [root])?.lastPathComponent,
+                       "language_server")
+    }
+
+    func testHubFileNamesTheLivePortAndToken() throws {
+        let home = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("hub-\(UUID().uuidString)")
+        let daemon = home.appendingPathComponent(".gemini/antigravity/daemon")
+        try FileManager.default.createDirectory(at: daemon, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let olderFile = daemon.appendingPathComponent("hub_60939.json")
+        try Data(#"{"pid":57164,"httpsPort":60938,"httpPort":60939,"lsVersion":"2.36.0","csrfToken":"live-token"}"#.utf8)
+            .write(to: olderFile)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)],
+                                              ofItemAtPath: olderFile.path)
+
+        let roots = AntigravityBridge.stateRoots(home: home)
+        XCTAssertEqual(roots.map(\.lastPathComponent), ["antigravity"])
+
+        XCTAssertEqual(
+            AntigravityBridge.hubEndpoint(in: roots, listeningPorts: { [60938] }),
+            AntigravityBridge.Endpoint(ports: [60938], csrfToken: "live-token")
+        )
+        XCTAssertNil(AntigravityBridge.hubEndpoint(in: roots, listeningPorts: { [50001] }))
+
+        let newerFile = daemon.appendingPathComponent("hub_50001.json")
+        try Data(#"{"httpsPort":50001,"csrfToken":"newer-token"}"#.utf8).write(to: newerFile)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_800_000_000)],
+                                              ofItemAtPath: newerFile.path)
+
+        XCTAssertEqual(
+            AntigravityBridge.hubEndpoint(in: roots, listeningPorts: { [60938, 50001] }),
+            AntigravityBridge.Endpoint(ports: [50001], csrfToken: "newer-token")
+        )
+        XCTAssertEqual(
+            AntigravityBridge.hubEndpoint(in: roots, listeningPorts: { [60938] }),
+            AntigravityBridge.Endpoint(ports: [60938], csrfToken: "live-token")
+        )
+
+        try Data(#"{"httpsPort":50001}"#.utf8).write(to: newerFile)
+        XCTAssertNil(AntigravityBridge.hubEndpoint(in: roots, listeningPorts: { [50001] }))
+
+        try Data(#"{"httpsPort":50001,"csrfToken":""}"#.utf8).write(to: newerFile)
+        XCTAssertNil(AntigravityBridge.hubEndpoint(in: roots, listeningPorts: { [50001] }))
+    }
+
+    func testDiscoverPrefersLiveHubFileAndFallsBackToProcessTable() throws {
+        let home = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("discover-hub-\(UUID().uuidString)")
+        let daemon = home.appendingPathComponent(".gemini/antigravity/daemon")
+        try FileManager.default.createDirectory(at: daemon, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let roots = AntigravityBridge.stateRoots(home: home)
+        let table = """
+        91826 /opt/custom/language_server --standalone --https_server_port 0 --app_data_dir antigravity --read_host_bridge_token_from_stdin
+        34221 /Users/user/.local/bin/agy
+        """
+
+        // Without any hub_*.json files, allListeningPorts is never invoked.
+        var checkedPorts = false
+        let cliOnly = try XCTUnwrap(
+            AntigravityBridge.discover(
+                processTable: table,
+                listeningPorts: { pid in pid == 34221 ? [54166] : [] },
+                hubRoots: roots,
+                allListeningPorts: {
+                    checkedPorts = true
+                    return [60938]
+                }
+            )
+        )
+        XCTAssertFalse(checkedPorts)
+        XCTAssertEqual(cliOnly, AntigravityBridge.Endpoint(ports: [54166], csrfToken: nil))
+
+        let hubFile = daemon.appendingPathComponent("hub_60939.json")
+        try Data(#"{"httpsPort":60938,"csrfToken":"hub-token"}"#.utf8).write(to: hubFile)
+
+        let liveHub = try XCTUnwrap(
+            AntigravityBridge.discover(
+                processTable: table,
+                listeningPorts: { pid in pid == 34221 ? [54166] : [] },
+                hubRoots: roots,
+                allListeningPorts: { [60938] }
+            )
+        )
+        XCTAssertEqual(liveHub, AntigravityBridge.Endpoint(ports: [60938], csrfToken: "hub-token"))
+
+        let fallback = try XCTUnwrap(
+            AntigravityBridge.discover(
+                processTable: table,
+                listeningPorts: { pid in pid == 34221 ? [54166] : [] },
+                hubRoots: roots,
+                allListeningPorts: { [] }
+            )
+        )
+        XCTAssertEqual(fallback, AntigravityBridge.Endpoint(ports: [54166], csrfToken: nil))
+    }
+
+    func testParseLoopbackPortsFromLSOF() {
+        let output = """
+        COMMAND     PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME
+        language_ 29283 vinz   12u  IPv4 0x1      0t0  TCP 127.0.0.1:63881 (LISTEN)
+        language_ 29283 vinz   13u  IPv6 0x2      0t0  TCP [::1]:63882 (LISTEN)
+        language_ 29283 vinz   14u  IPv4 0x3      0t0  TCP *:63883 (LISTEN)
+        httpd       999 vinz   15u  IPv4 0x4      0t0  TCP 192.168.1.5:8080 (LISTEN)
+        """
+        XCTAssertEqual(AntigravityBridge.parseLoopbackPorts(fromLSOF: output), Set([63881, 63882, 63883]))
+    }
+
+    func testIsIDERecognizesStdinBridgeLanguageServer() {
+        XCTAssertTrue(AntigravityBridge.isIDE(
+            "91826 /opt/custom/language_server --standalone --read_host_bridge_token_from_stdin"
+        ))
+        XCTAssertFalse(AntigravityBridge.isIDE(
+            "91826 /Applications/Windsurf.app/Contents/Resources/language_server --read_host_bridge_token_from_stdin"
+        ))
+    }
+
+    func testHubFileFallsBackToHTTPPortWhenHTTPSPortIsZero() throws {
+        let home = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("hub-http-\(UUID().uuidString)")
+        let daemon = home.appendingPathComponent(".gemini/antigravity/daemon")
+        try FileManager.default.createDirectory(at: daemon, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let httpOnly = daemon.appendingPathComponent("hub_52435.json")
+        try Data(#"{"pid":5634,"httpsPort":0,"httpPort":52435,"lsVersion":"2.43.1","csrfToken":"live-token","subclientType":"hub"}"#.utf8)
+            .write(to: httpOnly)
+
+        let roots = AntigravityBridge.stateRoots(home: home)
+        XCTAssertEqual(
+            AntigravityBridge.hubEndpoint(in: roots, listeningPorts: { [52435] }),
+            AntigravityBridge.Endpoint(ports: [52435], csrfToken: "live-token", scheme: .http)
+        )
+
+        let dual = daemon.appendingPathComponent("hub_52435.json")
+        try Data(#"{"httpsPort":60938,"httpPort":52435,"csrfToken":"dual-token"}"#.utf8).write(to: dual)
+        XCTAssertEqual(
+            AntigravityBridge.hubEndpoint(in: roots, listeningPorts: { [60938, 52435] }),
+            AntigravityBridge.Endpoint(ports: [60938], csrfToken: "dual-token", scheme: .https)
+        )
+        XCTAssertEqual(
+            AntigravityBridge.hubEndpoint(in: roots, listeningPorts: { [52435] }),
+            AntigravityBridge.Endpoint(ports: [52435], csrfToken: "dual-token", scheme: .http)
+        )
+    }
+
+    func testBridgeQuotaUsesHTTPSchemeForHTTPEndpointAndFallsBackToHTTP() async throws {
+        BridgeSchemeStub.reset()
+        let session = BridgeSchemeStub.session()
+
+        let httpEndpoint = AntigravityBridge.Endpoint(ports: [52435], csrfToken: "tok", scheme: .http)
+        let httpWindows = try await AntigravityBridge.quota(from: httpEndpoint, session: session)
+        XCTAssertFalse(httpWindows.isEmpty)
+        XCTAssertEqual(BridgeSchemeStub.recordedURLs, [
+            "http://127.0.0.1:52435/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
+        ])
+
+        BridgeSchemeStub.reset()
+        let httpsEndpoint = AntigravityBridge.Endpoint(ports: [50144], csrfToken: "tok", scheme: .https)
+        let fallbackWindows = try await AntigravityBridge.quota(from: httpsEndpoint, session: session)
+        XCTAssertFalse(fallbackWindows.isEmpty)
+        XCTAssertEqual(BridgeSchemeStub.recordedURLs, [
+            "https://127.0.0.1:50144/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
+            "http://127.0.0.1:50144/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
+        ])
+    }
+}
+
+private final class BridgeSchemeStub: URLProtocol {
+    private static let lock = NSLock()
+    private static var urls: [String] = []
+
+    static func reset() {
+        lock.lock(); urls = []; lock.unlock()
+    }
+
+    static var recordedURLs: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return urls
+    }
+
+    static func session() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [BridgeSchemeStub.self]
+        return URLSession(configuration: config)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let urlString = request.url?.absoluteString ?? ""
+        Self.lock.lock(); Self.urls.append(urlString); Self.lock.unlock()
+
+        if request.url?.scheme == "https" {
+            client?.urlProtocol(self, didFailWithError: URLError(.secureConnectionFailed))
+            return
+        }
+
+        let body = """
+        {"response":{"groups":[{"displayName":"Gemini Models","buckets":[
+          {"bucketId":"gemini-5h","displayName":"Five Hour Limit Remaining","window":"5h","remainingFraction":0.61}
+        ]}]}}
+        """
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200,
+                                       httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 /// Every keychain read risks interrupting someone, and the answer changes about
