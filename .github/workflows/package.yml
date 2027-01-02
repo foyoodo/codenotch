@@ -72,6 +72,12 @@ jobs:
       - name: Restore workspace ownership
         run: sudo chown -R "$(id -u):$(id -g)" build/ci Codenotch.xcodeproj
 
+      - name: Install macOS signing tools
+        uses: owngoal-dev/xcodebuild-linux-action-arm64/actions/setup@0e217dab9b4aa8656b2f12c4d65c9d89686805cb # v1.3.0
+        with:
+          skip-sdk: "true"
+          install-rcodesign: "true"
+
       - name: Sign and package macOS artifacts on Linux
         id: package
         uses: owngoal-dev/xcodebuild-linux-action-arm64/actions/package@0e217dab9b4aa8656b2f12c4d65c9d89686805cb # v1.3.0
